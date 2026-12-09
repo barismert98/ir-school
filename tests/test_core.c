@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../core/irs_compare.h"
 #include "../core/irs_format.h"
 #include "../core/irs_frame.h"
 #include "../core/irs_guess.h"
@@ -563,6 +564,131 @@ static void test_guess_long_frame_is_cut(void) {
     CHECK(irs_wire_bit(&guess.wire, 0) && !irs_wire_bit(&guess.wire, 1));
 }
 
+/* ---- irs_compare ---- */
+
+#define SENTENCE_MAX_LINES 4
+#define SENTENCE_MAX_CHARS 26
+
+static IrsCapture capture_b;
+
+static void make_decoded(IrsCapture* capture, const char* protocol, uint32_t address, uint32_t command) {
+    memset(capture, 0, sizeof(*capture));
+    strcpy(capture->protocol, protocol);
+    capture->is_decoded = true;
+    capture->address = address;
+    capture->command = command;
+    irs_frame_build(protocol, address, command, &capture->wire);
+}
+
+static void make_unrecognized(IrsCapture* capture, const uint8_t* bytes, uint16_t bit_count) {
+    start_capture(capture);
+    for(uint16_t i = 0; i < bit_count; i++)
+        irs_wire_append(&capture->wire, bytes[i / 8] & (0x80 >> (i % 8)));
+    capture->wire.coding = IrsCodingDistance;
+}
+
+static void check_sentence(const IrsComparison* comparison, const char* expected) {
+    char text[96];
+    irs_compare_sentence(comparison, text, sizeof(text));
+    CHECK_TEXT(text, expected);
+    check_text_fits(text, SENTENCE_MAX_LINES, SENTENCE_MAX_CHARS);
+}
+
+static uint16_t group_bit(const char* protocol, const char* label) {
+    return 1U << group_named(irs_profile_find(protocol), label);
+}
+
+static void test_compare_only_command(void) {
+    IrsComparison comparison;
+    make_decoded(&capture_a, "NEC", 0x2C, 0x11);
+    make_decoded(&capture_b, "NEC", 0x2C, 0x12);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    CHECK(comparison.same_protocol && comparison.is_decoded);
+    CHECK(!comparison.address_changed && comparison.command_changed);
+    CHECK(comparison.changed_groups ==
+          (group_bit("NEC", "Command") | group_bit("NEC", "Inverted command")));
+    check_sentence(&comparison, "Only the command changed.\nSame address, so it is\nthe same device talking.");
+}
+
+static void test_compare_other_address(void) {
+    IrsComparison comparison;
+    make_decoded(&capture_a, "NEC", 0x2C, 0x11);
+    make_decoded(&capture_b, "NEC", 0x61, 0x11);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    CHECK(comparison.address_changed && !comparison.command_changed);
+    CHECK(comparison.changed_groups ==
+          (group_bit("NEC", "Address") | group_bit("NEC", "Inverted address")));
+    check_sentence(&comparison, "Different address:\nanother device or\nanother brand.");
+    /* Address and command both changed: the address is what matters. */
+    make_decoded(&capture_b, "NEC", 0x61, 0x12);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    check_sentence(&comparison, "Different address:\nanother device or\nanother brand.");
+}
+
+static void test_compare_identical(void) {
+    IrsComparison comparison;
+    make_decoded(&capture_a, "RC5", 0x0B, 0x25);
+    make_decoded(&capture_b, "RC5", 0x0B, 0x25);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    CHECK(comparison.changed_groups == 0);
+    check_sentence(&comparison, "Identical: the same\nbutton again.");
+}
+
+static void test_compare_other_protocol(void) {
+    IrsComparison comparison;
+    make_decoded(&capture_a, "NEC", 0x2C, 0x11);
+    make_decoded(&capture_b, "NECext", 0x2C, 0x11);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    CHECK(!comparison.same_protocol && comparison.changed_groups == 0);
+    check_sentence(&comparison, "Another protocol: a\ndifferent remote or brand.");
+    make_unrecognized(&capture_b, (const uint8_t[]){0xFF}, 8);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    CHECK(!comparison.same_protocol);
+}
+
+/* Kaseikyo has no wire frame: fields are still compared. */
+static void test_compare_without_wire(void) {
+    IrsComparison comparison;
+    make_decoded(&capture_a, "Kaseikyo", 0x1002020, 0x3D);
+    make_decoded(&capture_b, "Kaseikyo", 0x1002020, 0x3E);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    CHECK(comparison.command_changed && !comparison.address_changed);
+    CHECK(comparison.changed_groups == 0);
+}
+
+static void test_compare_unrecognized(void) {
+    IrsComparison comparison;
+    const uint8_t first[] = {0xA0, 0x0F, 0x55};
+    const uint8_t second[] = {0xA1, 0x0F, 0x54};
+    make_unrecognized(&capture_a, first, 24);
+    make_unrecognized(&capture_b, second, 24);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    CHECK(comparison.same_protocol && !comparison.is_decoded && comparison.same_length);
+    CHECK(comparison.changed_bits == 2 && comparison.compared_bits == 24);
+    check_sentence(&comparison, "2 of 24 bits differ.");
+    make_unrecognized(&capture_b, first, 24);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    check_sentence(&comparison, "Identical: all 24 bits\nmatch.");
+    make_unrecognized(&capture_b, first, 20);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    CHECK(!comparison.same_length && comparison.changed_bits == 0);
+    check_sentence(&comparison, "Different lengths: not\nthe same kind of signal.");
+    make_unrecognized(&capture_a, first, 0);
+    make_unrecognized(&capture_b, first, 0);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    check_sentence(&comparison, "No bits to compare.");
+}
+
+static void test_compare_sentence_truncates(void) {
+    IrsComparison comparison;
+    char text[8];
+    make_decoded(&capture_a, "NEC", 0x2C, 0x11);
+    make_decoded(&capture_b, "NEC", 0x61, 0x11);
+    irs_compare(&capture_a, &capture_b, &comparison);
+    irs_compare_sentence(&comparison, text, sizeof(text));
+    CHECK(strlen(text) == sizeof(text) - 1);
+}
+
 int main(void) {
     test_format_hex();
     test_format_duration();
@@ -596,6 +722,13 @@ int main(void) {
     test_guess_width_without_header();
     test_guess_unknown_coding();
     test_guess_long_frame_is_cut();
+    test_compare_only_command();
+    test_compare_other_address();
+    test_compare_identical();
+    test_compare_other_protocol();
+    test_compare_without_wire();
+    test_compare_unrecognized();
+    test_compare_sentence_truncates();
     printf("%d checks, %d failed\n", checks_run, checks_failed);
     return checks_failed ? 1 : 0;
 }
