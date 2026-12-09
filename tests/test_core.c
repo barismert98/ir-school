@@ -8,6 +8,7 @@
 #include "../core/irs_guess.h"
 #include "../core/irs_profiles.h"
 #include "../core/irs_tv.h"
+#include "../helpers/irs_samples.h"
 
 static int checks_run = 0;
 static int checks_failed = 0;
@@ -975,6 +976,80 @@ static void test_demo_remote_frames(void) {
     CHECK(irs_group_value(nec, &wire, 2) == code.command);
 }
 
+/* ---- helpers/irs_samples ---- */
+
+#define SONY_ADDRESS   0x0B
+#define SONY_COMMAND   0x25
+#define AC_BITS        112
+#define AC_HEADER_MARK 6000
+#define AC_HEADER_SPACE 3000
+#define LONG_FRAME_BITS 64
+
+static void load_sample(IrsSampleId id, IrsCapture* capture) {
+    const IrsSample* sample = irs_sample_get(id);
+    start_capture(capture);
+    memcpy(capture->pulses, sample->pulses, sample->pulse_count * sizeof(int32_t));
+    capture->pulse_count = sample->pulse_count;
+}
+
+static void test_samples_fit(void) {
+    CHECK(irs_sample_count() == IrsSampleCount);
+    CHECK(irs_sample_get(IrsSampleCount) == NULL);
+    for(size_t i = 0; i < irs_sample_count(); i++) {
+        const IrsSample* sample = irs_sample_get(i);
+        CHECK(strlen(sample->title) > 0);
+        CHECK(sample->pulse_count >= IRS_MIN_UNKNOWN_PULSES);
+        CHECK(sample->pulse_count <= IRS_PULSE_MAX);
+        CHECK(sample->pulses[0] > 0);
+    }
+}
+
+/* The NEC examples must carry exactly the frame irs_frame_build rebuilds for
+ * the demo TV remote's buttons, read back from the pulse gaps by irs_guess. */
+static void check_nec_sample(IrsSampleId id, IrsTvButton button, uint16_t frames) {
+    const IrsCode code = irs_demo_remote_press(IrsDemoRemoteTv, button);
+    IrsWire expected;
+    irs_frame_build("NEC", code.address, code.command, &expected);
+    load_sample(id, &capture_a);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingDistance);
+    CHECK(guess.wire.header_mark_us == 9000 && guess.wire.header_space_us == 4500);
+    CHECK(same_bits(&guess.wire, &expected));
+    CHECK(guess.frame_count == frames);
+}
+
+static void test_samples_nec_match_frames(void) {
+    check_nec_sample(IrsSampleTvVolumeUp, IrsTvButtonVolumeUp, 1);
+    check_nec_sample(IrsSampleTvPower, IrsTvButtonPower, 1);
+    check_nec_sample(IrsSampleHeldButton, IrsTvButtonVolumeUp, 1 + 3);
+}
+
+static void test_samples_sony(void) {
+    IrsWire expected;
+    irs_frame_build("SIRC", SONY_ADDRESS, SONY_COMMAND, &expected);
+    load_sample(IrsSampleSonyPress, &capture_a);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingWidth && same_bits(&guess.wire, &expected));
+    CHECK(guess.frame_count == 3);
+}
+
+static void test_samples_air_conditioner(void) {
+    /* Same made-up state as AC_STATE in tools/make_samples.py. */
+    const uint8_t state[] = {
+        0xB4, 0x4B, 0x10, 0x18, 0x02, 0x00, 0x30, 0x00, 0x00, 0x81, 0x00, 0x0C, 0x00, 0xE6};
+    load_sample(IrsSampleAirConditioner, &capture_a);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingDistance);
+    CHECK(guess.wire.bit_count == AC_BITS && guess.wire.bit_count > LONG_FRAME_BITS);
+    CHECK(guess.wire.header_mark_us == AC_HEADER_MARK);
+    CHECK(guess.wire.header_space_us == AC_HEADER_SPACE);
+    CHECK(memcmp(guess.wire.bits, state, sizeof(state)) == 0);
+    CHECK(guess.frame_count == 1 && !guess.is_cut_short);
+    char text[16];
+    irs_format_wire_bytes(&guess.wire, 0, 3, text, sizeof(text));
+    CHECK_TEXT(text, "B4 4B 10");
+}
+
 int main(void) {
     test_format_hex();
     test_format_duration();
@@ -1029,6 +1104,10 @@ int main(void) {
     test_demo_remote_codes();
     test_demo_remote_drives_the_tv();
     test_demo_remote_frames();
+    test_samples_fit();
+    test_samples_nec_match_frames();
+    test_samples_sony();
+    test_samples_air_conditioner();
     printf("%d checks, %d failed\n", checks_run, checks_failed);
     return checks_failed ? 1 : 0;
 }
