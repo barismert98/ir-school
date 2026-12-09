@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "../core/irs_compare.h"
+#include "../core/irs_demo_remote.h"
 #include "../core/irs_format.h"
 #include "../core/irs_frame.h"
 #include "../core/irs_guess.h"
@@ -923,6 +924,57 @@ static void test_tv_messages_fit(void) {
     CHECK_TEXT(irs_tv_button_name(IrsTvButtonChannelDown), "Channel -");
 }
 
+/* ---- irs_demo_remote ---- */
+
+static IrsTvVerdict demo_press(IrsDemoRemote remote, IrsTvButton button, bool is_repeat) {
+    const IrsCode code = irs_demo_remote_press(remote, button);
+    return irs_tv_hear(&tv, &code, is_repeat);
+}
+
+static void test_demo_remote_codes(void) {
+    CHECK_TEXT(irs_demo_remote_name(IrsDemoRemoteTv), "TV remote");
+    CHECK_TEXT(irs_demo_remote_name(IrsDemoRemoteSoundbar), "Soundbar remote");
+    for(int remote = 0; remote < IrsDemoRemoteCount; remote++) {
+        for(int button = 0; button < IrsTvButtonCount; button++) {
+            const IrsCode code = irs_demo_remote_press(remote, button);
+            CHECK_TEXT(code.protocol, "NEC");
+            CHECK(code.is_decoded && code.address_bits == 8 && code.command_bits == 8);
+            CHECK(code.address <= 0xFF && code.command <= 0xFF);
+            for(int other = 0; other < button; other++)
+                CHECK(irs_demo_remote_press(remote, other).command != code.command);
+        }
+    }
+    const IrsCode tv_power = irs_demo_remote_press(IrsDemoRemoteTv, IrsTvButtonPower);
+    const IrsCode bar_power = irs_demo_remote_press(IrsDemoRemoteSoundbar, IrsTvButtonPower);
+    CHECK(tv_power.address != bar_power.address);
+    /* Same button numbers on purpose: only the address tells the remotes apart. */
+    CHECK(tv_power.command == bar_power.command);
+}
+
+static void test_demo_remote_drives_the_tv(void) {
+    irs_tv_reset(&tv);
+    CHECK(demo_press(IrsDemoRemoteTv, IrsTvButtonPower, false) == IrsTvVerdictPaired);
+    for(int button = 0; button < IrsTvButtonCount; button++)
+        demo_press(IrsDemoRemoteTv, button, false);
+    CHECK(tv.stage == IrsTvStageWatch);
+    CHECK(demo_press(IrsDemoRemoteSoundbar, IrsTvButtonVolumeUp, false) == IrsTvVerdictNotMyRemote);
+    const uint8_t volume = tv.volume;
+    demo_press(IrsDemoRemoteTv, IrsTvButtonVolumeUp, false);
+    for(int i = 0; i < 3; i++)
+        demo_press(IrsDemoRemoteTv, IrsTvButtonVolumeUp, true);
+    CHECK(tv.volume == volume + 4);
+}
+
+/* Each demo press rebuilds into a NEC frame, like a real capture. */
+static void test_demo_remote_frames(void) {
+    const IrsCode code = irs_demo_remote_press(IrsDemoRemoteTv, IrsTvButtonVolumeUp);
+    IrsWire wire;
+    CHECK(irs_frame_build(code.protocol, code.address, code.command, &wire));
+    const IrsProfile* nec = irs_profile_find("NEC");
+    CHECK(irs_group_value(nec, &wire, 0) == code.address);
+    CHECK(irs_group_value(nec, &wire, 2) == code.command);
+}
+
 int main(void) {
     test_format_hex();
     test_format_duration();
@@ -974,6 +1026,9 @@ int main(void) {
     test_tv_power();
     test_tv_unpair();
     test_tv_messages_fit();
+    test_demo_remote_codes();
+    test_demo_remote_drives_the_tv();
+    test_demo_remote_frames();
     printf("%d checks, %d failed\n", checks_run, checks_failed);
     return checks_failed ? 1 : 0;
 }
