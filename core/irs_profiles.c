@@ -39,19 +39,19 @@
 
 /* ---- Why pages, shared where protocols share the idea ---- */
 
-#define WHY_CARRIER                                                                     \
+#define WHY_CARRIER \
     "While a mark is on, the\nLED blinks 38,000 times\na second. The TV only\nlistens for that beat,\nso lamps don't fool it."
 #define WHY_NEC_BITS \
     "Every bit starts with a\nshort flash. A short gap\nafter it is a 0, a gap\nthree times as long is\na 1."
-#define WHY_NEC_COPIES                                                              \
+#define WHY_NEC_COPIES \
     "Address and command go\nout twice, the second\ncopy with every bit\nflipped. If the copies\ndisagree, the TV drops it."
-#define WHY_NEC_REPEAT                                                            \
+#define WHY_NEC_REPEAT \
     "Hold a button and the\ncommand is not sent again.\nEvery 110 ms the remote\nsends a short repeat\ncode: still held."
-#define WHY_ADDRESS_COMMAND                                                              \
+#define WHY_ADDRESS_COMMAND \
     "The address names the\ndevice, so a TV ignores\nits soundbar. The command\nnames the button. Each\ngoes out LSB first."
-#define WHY_TOGGLE                                                                         \
+#define WHY_TOGGLE \
     "A toggle bit flips with\neach new press, so the TV\ntells a held button from\ntwo presses. Flipper does\nnot report it: it shows ?"
-#define WHY_MANCHESTER                                                                \
+#define WHY_MANCHESTER \
     "RC5 cuts every bit into\ntwo halves. Light off then\non is a 1, on then off is\na 0. This is Manchester\ncoding."
 
 static const char* const nec_why[] = {WHY_CARRIER, WHY_NEC_BITS, WHY_NEC_COPIES, WHY_NEC_REPEAT};
