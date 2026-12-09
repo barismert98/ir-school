@@ -3,6 +3,7 @@
 
 #include "../core/irs_format.h"
 #include "../core/irs_frame.h"
+#include "../core/irs_guess.h"
 #include "../core/irs_profiles.h"
 
 static int checks_run = 0;
@@ -354,6 +355,214 @@ static void test_groups_on_short_wires(void) {
     CHECK(!irs_group_fits(generic, &wire, 0));
 }
 
+/* ---- Pulse builders for irs_guess ---- */
+
+#define JITTER_PERCENT     25
+#define PERCENT            100
+#define NEC_REPEAT_GAP_US  40000
+#define SIRC_FRAME_GAP_US  20000
+#define LCG_MULTIPLIER     1103515245u
+#define LCG_INCREMENT      12345u
+#define LCG_SHIFT          16
+#define JITTER_SEED        2026u
+#define TOLERANCE_PERCENT  30
+
+static IrsCapture capture_a;
+static IrsGuess guess;
+
+static void push_pulse(IrsCapture* capture, int32_t pulse) {
+    if(capture->pulse_count < IRS_PULSE_MAX) {
+        capture->pulses[capture->pulse_count++] = pulse;
+    } else {
+        capture->pulses_truncated = true;
+    }
+}
+
+/* Writes one frame the way its profile draws it: header, bit cells, stop mark. */
+static void push_frame(IrsCapture* capture, const IrsWire* wire, const IrsProfile* profile) {
+    if(profile->header_mark_us) {
+        push_pulse(capture, profile->header_mark_us);
+        push_pulse(capture, -(int32_t)profile->header_space_us);
+    }
+    for(uint16_t i = 0; i < wire->bit_count; i++) {
+        const IrsBitShape* shape = irs_wire_bit(wire, i) ? &profile->one : &profile->zero;
+        push_pulse(capture, shape->first_us);
+        push_pulse(capture, shape->second_us);
+    }
+    if(profile->coding == IrsCodingDistance) push_pulse(capture, profile->zero.first_us);
+}
+
+static void start_capture(IrsCapture* capture) {
+    memset(capture, 0, sizeof(*capture));
+    strcpy(capture->protocol, IRS_PROTOCOL_UNRECOGNIZED);
+}
+
+/* Stretches or shrinks every pulse by up to 25 percent, the same way each run. */
+static void add_jitter(IrsCapture* capture) {
+    uint32_t state = JITTER_SEED;
+    for(uint16_t i = 0; i < capture->pulse_count; i++) {
+        state = state * LCG_MULTIPLIER + LCG_INCREMENT;
+        const int32_t percent = (int32_t)((state >> LCG_SHIFT) % (2 * JITTER_PERCENT + 1)) -
+                                JITTER_PERCENT;
+        capture->pulses[i] += capture->pulses[i] * percent / PERCENT;
+    }
+}
+
+static bool near(uint32_t value, uint32_t target) {
+    return value * PERCENT >= target * (PERCENT - TOLERANCE_PERCENT) &&
+           value * PERCENT <= target * (PERCENT + TOLERANCE_PERCENT);
+}
+
+static bool same_bits(const IrsWire* a, const IrsWire* b) {
+    if(a->bit_count != b->bit_count) return false;
+    for(uint16_t i = 0; i < a->bit_count; i++) {
+        if(irs_wire_bit(a, i) != irs_wire_bit(b, i)) return false;
+    }
+    return true;
+}
+
+static void build_nec(IrsCapture* capture, IrsWire* wire) {
+    start_capture(capture);
+    irs_frame_build("NEC", 0x2C, 0x11, wire);
+    push_frame(capture, wire, irs_profile_find("NEC"));
+}
+
+static void test_guess_empty(void) {
+    start_capture(&capture_a);
+    memset(&guess, 0xAA, sizeof(guess));
+    CHECK(!irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingUnknown && guess.wire.bit_count == 0);
+    CHECK(guess.frame_count == 0 && !guess.is_cut_short);
+    /* Only darkness: still nothing. */
+    push_pulse(&capture_a, -5000);
+    CHECK(!irs_guess(&capture_a, &guess));
+    CHECK(guess.frame_count == 0);
+}
+
+static void test_guess_nec_distance(void) {
+    IrsWire sent;
+    build_nec(&capture_a, &sent);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingDistance);
+    CHECK(guess.wire.header_mark_us == 9000 && guess.wire.header_space_us == 4500);
+    CHECK(same_bits(&guess.wire, &sent));
+    CHECK(guess.frame_count == 1);
+    CHECK(guess.zero.first_us == 560 && guess.zero.second_us == -560);
+    CHECK(guess.one.first_us == 560 && guess.one.second_us == -1690);
+}
+
+static void test_guess_skips_leading_dark(void) {
+    IrsWire sent;
+    build_nec(&capture_a, &sent);
+    memmove(&capture_a.pulses[1], &capture_a.pulses[0], capture_a.pulse_count * sizeof(int32_t));
+    capture_a.pulses[0] = -30000;
+    capture_a.pulse_count++;
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(same_bits(&guess.wire, &sent));
+}
+
+static void test_guess_nec_jittered(void) {
+    IrsWire sent;
+    build_nec(&capture_a, &sent);
+    add_jitter(&capture_a);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingDistance);
+    CHECK(near(guess.wire.header_mark_us, 9000) && near(guess.wire.header_space_us, 4500));
+    CHECK(same_bits(&guess.wire, &sent));
+}
+
+static void test_guess_counts_repeat_frames(void) {
+    IrsWire sent;
+    build_nec(&capture_a, &sent);
+    for(int i = 0; i < 3; i++) {
+        push_pulse(&capture_a, -NEC_REPEAT_GAP_US);
+        push_pulse(&capture_a, 9000);
+        push_pulse(&capture_a, -2250);
+        push_pulse(&capture_a, 560);
+    }
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.frame_count == 4);
+    CHECK(same_bits(&guess.wire, &sent));
+}
+
+static void test_guess_truncated_frame(void) {
+    IrsWire sent;
+    build_nec(&capture_a, &sent);
+    /* Header, 20 whole bits, then the mark of bit 21 with its space lost. */
+    capture_a.pulse_count = 2 + 20 * 2 + 1;
+    capture_a.pulses_truncated = true;
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.bit_count == 20);
+    CHECK(irs_wire_read(&guess.wire, 0, 20) == irs_wire_read(&sent, 0, 20));
+}
+
+static void test_guess_sirc_width(void) {
+    IrsWire sent;
+    const IrsProfile* sirc = irs_profile_find("SIRC");
+    start_capture(&capture_a);
+    irs_frame_build("SIRC", 0x0B, 0x25, &sent);
+    for(int frame = 0; frame < 3; frame++) {
+        push_frame(&capture_a, &sent, sirc);
+        /* The last space of a SIRC frame is the gap before the next one. */
+        capture_a.pulses[capture_a.pulse_count - 1] = -SIRC_FRAME_GAP_US;
+    }
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingWidth);
+    CHECK(guess.wire.header_mark_us == 2400 && guess.wire.header_space_us == 600);
+    CHECK(same_bits(&guess.wire, &sent));
+    CHECK(guess.frame_count == 3);
+    CHECK(guess.one.first_us == 1200 && guess.zero.first_us == 600);
+
+    add_jitter(&capture_a);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingWidth && same_bits(&guess.wire, &sent));
+    CHECK(near(guess.wire.header_mark_us, 2400));
+}
+
+/* An unknown remote that uses pulse width and has no header. */
+static void test_guess_width_without_header(void) {
+    const uint8_t pattern[] = {0x1F, 0x00, 0xB6};
+    start_capture(&capture_a);
+    IrsWire sent = {0};
+    for(uint16_t i = 0; i < 24; i++)
+        irs_wire_append(&sent, pattern[i / 8] & (0x80 >> (i % 8)));
+    for(uint16_t i = 0; i < sent.bit_count; i++) {
+        push_pulse(&capture_a, irs_wire_bit(&sent, i) ? 1200 : 400);
+        push_pulse(&capture_a, -400);
+    }
+    add_jitter(&capture_a);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingWidth);
+    CHECK(guess.wire.header_mark_us == 0 && guess.wire.header_space_us == 0);
+    CHECK(same_bits(&guess.wire, &sent));
+}
+
+/* Marks and spaces spread evenly: neither falls into two clusters. */
+static void test_guess_unknown_coding(void) {
+    start_capture(&capture_a);
+    for(int32_t i = 0; i < 30; i++) {
+        push_pulse(&capture_a, 400 + i * 37);
+        push_pulse(&capture_a, -(1500 - i * 37));
+    }
+    CHECK(!irs_guess(&capture_a, &guess));
+    CHECK(guess.wire.coding == IrsCodingUnknown && guess.wire.bit_count == 0);
+    CHECK(guess.frame_count == 1);
+}
+
+static void test_guess_long_frame_is_cut(void) {
+    start_capture(&capture_a);
+    push_pulse(&capture_a, 6000);
+    push_pulse(&capture_a, -3000);
+    for(int i = 0; i < 200; i++) {
+        push_pulse(&capture_a, 500);
+        push_pulse(&capture_a, i % 3 ? -500 : -1500);
+    }
+    push_pulse(&capture_a, 500);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(guess.is_cut_short && guess.wire.bit_count == IRS_WIRE_BITS_MAX);
+    CHECK(irs_wire_bit(&guess.wire, 0) && !irs_wire_bit(&guess.wire, 1));
+}
+
 int main(void) {
     test_format_hex();
     test_format_duration();
@@ -377,6 +586,16 @@ int main(void) {
     test_profile_timings_match_frames();
     test_group_values_match_fields();
     test_groups_on_short_wires();
+    test_guess_empty();
+    test_guess_nec_distance();
+    test_guess_skips_leading_dark();
+    test_guess_nec_jittered();
+    test_guess_counts_repeat_frames();
+    test_guess_truncated_frame();
+    test_guess_sirc_width();
+    test_guess_width_without_header();
+    test_guess_unknown_coding();
+    test_guess_long_frame_is_cut();
     printf("%d checks, %d failed\n", checks_run, checks_failed);
     return checks_failed ? 1 : 0;
 }
