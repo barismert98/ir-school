@@ -6,6 +6,7 @@
 #include "../core/irs_frame.h"
 #include "../core/irs_guess.h"
 #include "../core/irs_profiles.h"
+#include "../core/irs_tv.h"
 
 static int checks_run = 0;
 static int checks_failed = 0;
@@ -689,6 +690,239 @@ static void test_compare_sentence_truncates(void) {
     CHECK(strlen(text) == sizeof(text) - 1);
 }
 
+/* ---- irs_tv ---- */
+
+#define TV_TITLE_MAX     13
+#define TV_TEXT_LINES    3
+#define TV_TEXT_CHARS    26
+#define TV_ADDRESS       0x2C
+#define OTHER_ADDRESS    0x61
+#define POWER            0x10
+#define VOLUME_UP        0x11
+#define VOLUME_DOWN      0x12
+#define CHANNEL_UP       0x13
+#define CHANNEL_DOWN     0x14
+#define UNKNOWN_COMMAND  0x15
+
+static IrsTv tv;
+
+static IrsCode nec_code(uint32_t address, uint32_t command) {
+    IrsCode code = {0};
+    strcpy(code.protocol, "NEC");
+    code.is_decoded = true;
+    code.address = address;
+    code.command = command;
+    code.address_bits = 8;
+    code.command_bits = 8;
+    return code;
+}
+
+static IrsTvVerdict press(uint32_t command) {
+    const IrsCode code = nec_code(TV_ADDRESS, command);
+    return irs_tv_hear(&tv, &code, false);
+}
+
+static IrsTvVerdict hold(uint32_t command) {
+    const IrsCode code = nec_code(TV_ADDRESS, command);
+    return irs_tv_hear(&tv, &code, true);
+}
+
+static void check_message(IrsTvVerdict verdict, const char* title, const char* text) {
+    IrsTvMessage message;
+    irs_tv_message(&tv, verdict, &message);
+    CHECK_TEXT(message.title, title);
+    CHECK_TEXT(message.text, text);
+}
+
+/* Pairs and teaches every button, leaving the TV on and watching. */
+static void set_up_tv(void) {
+    irs_tv_reset(&tv);
+    press(POWER);
+    const uint32_t commands[] = {POWER, VOLUME_UP, VOLUME_DOWN, CHANNEL_UP, CHANNEL_DOWN};
+    for(size_t i = 0; i < COUNT_OF(commands); i++)
+        press(commands[i]);
+}
+
+static void test_tv_pairing(void) {
+    irs_tv_reset(&tv);
+    CHECK(tv.stage == IrsTvStagePair);
+    check_message(IrsTvVerdictNone, "Pair", "Press any button on\nyour remote.");
+
+    static IrsCapture unknown;
+    start_capture(&unknown);
+    IrsCode code = irs_code_from_capture(&unknown);
+    CHECK(irs_tv_hear(&tv, &code, false) == IrsTvVerdictCannotPair);
+    check_message(IrsTvVerdictCannotPair, "Can't pair", "I cannot read this\nremote.");
+    CHECK(hold(POWER) == IrsTvVerdictNone);
+    CHECK(tv.stage == IrsTvStagePair);
+
+    CHECK(press(VOLUME_UP) == IrsTvVerdictPaired);
+    CHECK(tv.stage == IrsTvStageTeach && tv.paired.address == TV_ADDRESS);
+    check_message(IrsTvVerdictPaired, "Paired", "Address 0x2C.\nNow press Power.");
+}
+
+static void test_tv_code_from_capture(void) {
+    make_decoded(&capture_a, "NECext", 0x1234, 0xABCD);
+    capture_a.address_bits = 16;
+    capture_a.command_bits = 16;
+    const IrsCode code = irs_code_from_capture(&capture_a);
+    CHECK_TEXT(code.protocol, "NECext");
+    CHECK(code.is_decoded && code.address == 0x1234 && code.command == 0xABCD);
+    CHECK(code.address_bits == 16 && code.command_bits == 16);
+}
+
+static void test_tv_teaching(void) {
+    irs_tv_reset(&tv);
+    press(0x40);
+    CHECK(irs_tv_prompt(&tv) == IrsTvButtonPower);
+    CHECK(press(POWER) == IrsTvVerdictTaught);
+    check_message(IrsTvVerdictTaught, "Learned", "Power is 0x10.\nNow press Volume +.");
+    CHECK(hold(POWER) == IrsTvVerdictNone);
+    CHECK(irs_tv_prompt(&tv) == IrsTvButtonVolumeUp);
+
+    CHECK(press(POWER) == IrsTvVerdictAlreadyTaught);
+    check_message(IrsTvVerdictAlreadyTaught, "Refused", "0x10 is already\nPower.");
+    CHECK(irs_tv_prompt(&tv) == IrsTvButtonVolumeUp);
+
+    const IrsCode stranger = nec_code(OTHER_ADDRESS, VOLUME_UP);
+    CHECK(irs_tv_hear(&tv, &stranger, false) == IrsTvVerdictNotMyRemote);
+    CHECK(irs_tv_prompt(&tv) == IrsTvButtonVolumeUp);
+
+    CHECK(press(VOLUME_UP) == IrsTvVerdictTaught);
+    CHECK(irs_tv_skip(&tv) == IrsTvVerdictSkipped);
+    check_message(IrsTvVerdictSkipped, "Skipped", "No Volume - button.\nNow press Channel +.");
+    CHECK(press(CHANNEL_UP) == IrsTvVerdictTaught);
+    CHECK(press(CHANNEL_DOWN) == IrsTvVerdictReady);
+    CHECK(tv.stage == IrsTvStageWatch && tv.is_on);
+    check_message(IrsTvVerdictReady, "Ready", "All set. Use your\nremote on the TV.");
+    CHECK(irs_tv_skip(&tv) == IrsTvVerdictNone);
+    /* The skipped button has no job now. */
+    CHECK(press(VOLUME_DOWN) == IrsTvVerdictNoJob);
+}
+
+static void test_tv_skip_to_the_end(void) {
+    irs_tv_reset(&tv);
+    CHECK(irs_tv_skip(&tv) == IrsTvVerdictNone);
+    press(POWER);
+    for(int i = 0; i < IrsTvButtonCount - 1; i++)
+        CHECK(irs_tv_skip(&tv) == IrsTvVerdictSkipped);
+    CHECK(irs_tv_skip(&tv) == IrsTvVerdictReady);
+    CHECK(press(POWER) == IrsTvVerdictNoJob);
+}
+
+static void test_tv_strangers(void) {
+    set_up_tv();
+    const IrsCode other_address = nec_code(OTHER_ADDRESS, POWER);
+    CHECK(irs_tv_hear(&tv, &other_address, false) == IrsTvVerdictNotMyRemote);
+    check_message(IrsTvVerdictNotMyRemote, "Not mine", "Not my remote:\naddress 0x61\n(mine is 0x2C)");
+
+    IrsCode other_protocol = nec_code(TV_ADDRESS, POWER);
+    strcpy(other_protocol.protocol, "Samsung32");
+    CHECK(irs_tv_hear(&tv, &other_protocol, false) == IrsTvVerdictNotMyRemote);
+    check_message(IrsTvVerdictNotMyRemote, "Not mine", "Not my remote:\nSamsung32\n(mine is NEC)");
+
+    static IrsCapture unknown;
+    start_capture(&unknown);
+    const IrsCode unreadable = irs_code_from_capture(&unknown);
+    CHECK(irs_tv_hear(&tv, &unreadable, false) == IrsTvVerdictNotMyRemote);
+    check_message(IrsTvVerdictNotMyRemote, "Not mine", "Not my remote:\nI cannot read it.");
+
+    CHECK(press(UNKNOWN_COMMAND) == IrsTvVerdictNoJob);
+    check_message(IrsTvVerdictNoJob, "No job", "Button 0x15: this TV\nhas no job for it.");
+    CHECK(tv.is_on && tv.channel == 1);
+}
+
+static void test_tv_volume_follows_repeats(void) {
+    set_up_tv();
+    const uint8_t start = tv.volume;
+    CHECK(press(VOLUME_UP) == IrsTvVerdictVolume && tv.volume == start + 1);
+    CHECK(hold(VOLUME_UP) == IrsTvVerdictVolume && tv.volume == start + 2);
+    CHECK(hold(VOLUME_UP) == IrsTvVerdictVolume && tv.volume == start + 3);
+    check_message(IrsTvVerdictVolume, "Volume", "Volume 13 of 20.\nHeld: it keeps going.");
+    for(int i = 0; i < 30; i++)
+        hold(VOLUME_UP);
+    CHECK(tv.volume == IRS_TV_VOLUME_MAX);
+    CHECK(press(VOLUME_DOWN) == IrsTvVerdictVolume && tv.volume == IRS_TV_VOLUME_MAX - 1);
+    check_message(IrsTvVerdictVolume, "Volume", "Volume 19 of 20.");
+    for(int i = 0; i < 30; i++)
+        hold(VOLUME_DOWN);
+    CHECK(tv.volume == 0);
+}
+
+static void test_tv_channel_ignores_repeats(void) {
+    set_up_tv();
+    CHECK(press(CHANNEL_UP) == IrsTvVerdictChannel && tv.channel == 2);
+    check_message(IrsTvVerdictChannel, "Channel", "Channel 2.");
+    CHECK(hold(CHANNEL_UP) == IrsTvVerdictHeldOnce && tv.channel == 2);
+    check_message(IrsTvVerdictHeldOnce, "Held", "Held: channel changes\nonce.");
+    CHECK(hold(CHANNEL_UP) == IrsTvVerdictNone && tv.channel == 2);
+    /* A new press is a new hold. */
+    CHECK(press(CHANNEL_UP) == IrsTvVerdictChannel && tv.channel == 3);
+    CHECK(hold(CHANNEL_UP) == IrsTvVerdictHeldOnce);
+}
+
+static void test_tv_channel_wraps(void) {
+    set_up_tv();
+    CHECK(press(CHANNEL_DOWN) == IrsTvVerdictChannel && tv.channel == IRS_TV_CHANNEL_MAX);
+    CHECK(press(CHANNEL_UP) == IrsTvVerdictChannel && tv.channel == IRS_TV_CHANNEL_MIN);
+}
+
+static void test_tv_power(void) {
+    set_up_tv();
+    CHECK(press(POWER) == IrsTvVerdictPowerOff && !tv.is_on);
+    check_message(IrsTvVerdictPowerOff, "Off", "Power off. Only Power\nworks now.");
+    CHECK(hold(POWER) == IrsTvVerdictHeldOnce && !tv.is_on);
+    check_message(IrsTvVerdictHeldOnce, "Held", "Held: power acts once.");
+    const uint8_t volume = tv.volume;
+    CHECK(press(VOLUME_UP) == IrsTvVerdictOff && tv.volume == volume);
+    CHECK(hold(VOLUME_UP) == IrsTvVerdictOff && tv.volume == volume);
+    check_message(IrsTvVerdictOff, "Off", "The TV is off. Only\nPower works.");
+    CHECK(press(CHANNEL_UP) == IrsTvVerdictOff && tv.channel == 1);
+    CHECK(press(UNKNOWN_COMMAND) == IrsTvVerdictNoJob);
+    CHECK(press(POWER) == IrsTvVerdictPowerOn && tv.is_on);
+    check_message(IrsTvVerdictPowerOn, "On", "Power on.");
+}
+
+static void test_tv_unpair(void) {
+    set_up_tv();
+    irs_tv_reset(&tv);
+    CHECK(tv.stage == IrsTvStagePair);
+    const IrsCode other = nec_code(OTHER_ADDRESS, POWER);
+    CHECK(irs_tv_hear(&tv, &other, false) == IrsTvVerdictPaired);
+}
+
+static void check_message_fits(IrsTvVerdict verdict) {
+    IrsTvMessage message;
+    irs_tv_message(&tv, verdict, &message);
+    CHECK(strlen(message.title) > 0 && strlen(message.title) <= TV_TITLE_MAX);
+    check_text_fits(message.text, TV_TEXT_LINES, TV_TEXT_CHARS);
+}
+
+static void test_tv_messages_fit(void) {
+    /* Widest fields: a 26-bit NEC42ext address against a long protocol name. */
+    irs_tv_reset(&tv);
+    IrsCode wide = nec_code(0x3FFFFFF, 0xFFFF);
+    strcpy(wide.protocol, "NEC42ext");
+    wide.address_bits = 26;
+    wide.command_bits = 16;
+    irs_tv_hear(&tv, &wide, false);
+    IrsCode stranger = wide;
+    strcpy(stranger.protocol, "Samsung32");
+    irs_tv_hear(&tv, &stranger, false);
+    for(int stage = 0; stage < 3; stage++) {
+        for(int verdict = IrsTvVerdictNone; verdict <= IrsTvVerdictOff; verdict++) {
+            for(int button = 0; button < IrsTvButtonCount; button++) {
+                tv.last_button = button;
+                tv.duplicate_of = button;
+                tv.teach_index = button;
+                check_message_fits(verdict);
+            }
+        }
+        tv.stage = stage + 1 < 3 ? (IrsTvStage)(stage + 1) : tv.stage;
+    }
+    CHECK_TEXT(irs_tv_button_name(IrsTvButtonChannelDown), "Channel -");
+}
+
 int main(void) {
     test_format_hex();
     test_format_duration();
@@ -729,6 +963,17 @@ int main(void) {
     test_compare_without_wire();
     test_compare_unrecognized();
     test_compare_sentence_truncates();
+    test_tv_pairing();
+    test_tv_code_from_capture();
+    test_tv_teaching();
+    test_tv_skip_to_the_end();
+    test_tv_strangers();
+    test_tv_volume_follows_repeats();
+    test_tv_channel_ignores_repeats();
+    test_tv_channel_wraps();
+    test_tv_power();
+    test_tv_unpair();
+    test_tv_messages_fit();
     printf("%d checks, %d failed\n", checks_run, checks_failed);
     return checks_failed ? 1 : 0;
 }
