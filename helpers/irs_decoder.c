@@ -5,6 +5,7 @@
 
 #include "../core/irs_frame.h"
 #include "../core/irs_guess.h"
+#include "../core/irs_signal.h"
 
 #define PULSE_DURATION_MAX ((uint32_t)INT32_MAX)
 
@@ -14,6 +15,8 @@ struct IrsDecoder {
     IrsGuess guess;
     bool is_published; /* a decoded capture of this signal went out already */
     bool is_abandoned; /* pulses were lost: wait for the end of the signal */
+    uint16_t frames_seen; /* frames and repeat codes of the published code */
+    uint16_t frames_per_press; /* what the protocol sends even for a tap */
     IrsDecoderCallback callback;
     void* context;
 };
@@ -59,17 +62,32 @@ static void start_decoded_capture(IrsDecoder* decoder, const InfraredMessage* me
     capture->command_bits = infrared_get_protocol_command_length(message->protocol);
     capture->repeat_count = 0;
     irs_frame_build(capture->protocol, capture->address, capture->command, &capture->wire);
+    decoder->frames_seen = 1;
+    decoder->frames_per_press =
+        (uint16_t)infrared_get_protocol_min_repeat_count(message->protocol);
     decoder->is_published = true;
     publish(decoder, IrsDecoderEventPress);
 }
 
 /* Protocols without a repeat code (Sony, RC5) resend the whole frame while a
- * button is held, so an identical frame in the same signal counts as a repeat. */
+ * button is held, so an identical frame in the same signal belongs to the press. */
+static bool continues_press(const IrsDecoder* decoder, const InfraredMessage* message) {
+    return decoder->is_published &&
+           (message->repeat || is_same_code(&decoder->capture, message));
+}
+
+/* Sony sends every press three times, so only frames past those mean a hold. */
+static void count_frame(IrsDecoder* decoder) {
+    if(decoder->frames_seen < UINT16_MAX) decoder->frames_seen++;
+    const uint16_t repeats = irs_hold_repeats(decoder->frames_per_press, decoder->frames_seen);
+    if(repeats == decoder->capture.repeat_count) return;
+    decoder->capture.repeat_count = repeats;
+    publish(decoder, IrsDecoderEventRepeat);
+}
+
 static void handle_message(IrsDecoder* decoder, const InfraredMessage* message) {
-    const bool is_held = message->repeat || is_same_code(&decoder->capture, message);
-    if(decoder->is_published && is_held) {
-        decoder->capture.repeat_count++;
-        publish(decoder, IrsDecoderEventRepeat);
+    if(continues_press(decoder, message)) {
+        count_frame(decoder);
     } else if(!message->repeat) {
         start_decoded_capture(decoder, message);
     }
