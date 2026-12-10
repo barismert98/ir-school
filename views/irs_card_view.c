@@ -64,6 +64,9 @@
 #define SCALE_Y          52
 #define SCALE_PX         (1000 / WAVE_US_PER_PX)
 #define SCALE_TEXT_GAP   3
+#define CUT_MARK_TEXT    "cut"
+#define CUT_MARK_WIDTH   13 /* CUT_MARK_TEXT in FontSecondary */
+#define CUT_MARK_GAP     2
 
 typedef enum {
     IrsLayerSummary,
@@ -290,7 +293,12 @@ static void draw_unrecognized_summary(Canvas* canvas, const IrsCardViewModel* mo
         return;
     }
     snprintf(
-        text, sizeof(text), "%u bits, %s", (unsigned)wire->bit_count, coding_name(wire->coding));
+        text,
+        sizeof(text),
+        "%u%s bits, %s",
+        (unsigned)wire->bit_count,
+        model->guess.is_cut_short ? "+" : "",
+        coding_name(wire->coding));
     canvas_draw_str(canvas, 1, FIRST_LINE_Y, text);
     draw_header_timing(canvas, wire, FIRST_LINE_Y + TEXT_LINE_H);
     if(wire->bit_count > LONG_FRAME_BITS)
@@ -400,10 +408,11 @@ static void draw_unrecognized_bits(Canvas* canvas, const IrsCardViewModel* model
     snprintf(
         text,
         sizeof(text),
-        "Bytes %u-%u of %u, in hex",
+        "Bytes %u-%u of %u%s, in hex",
         (unsigned)first_byte + 1,
         (unsigned)last_byte,
-        (unsigned)byte_count);
+        (unsigned)byte_count,
+        model->guess.is_cut_short ? "+" : "");
     canvas_draw_str(canvas, 1, BYTES_FOOTER_Y, text);
 }
 
@@ -437,8 +446,10 @@ static int32_t wave_width_px(const IrsCapture* capture) {
     return width;
 }
 
+/* A cut recording ends in a mark that scrolling must reach too. */
 static int32_t wave_scroll_max(const IrsCapture* capture) {
-    return MAX(wave_width_px(capture) - CONTENT_RIGHT, 0);
+    const int32_t mark = capture->pulses_truncated ? CUT_MARK_GAP + CUT_MARK_WIDTH : 0;
+    return MAX(wave_width_px(capture) + mark - CONTENT_RIGHT, 0);
 }
 
 /* Bit cells line up with pulses only when each bit is one mark and one space. */
@@ -484,6 +495,13 @@ static void draw_cell_label(Canvas* canvas, const IrsCardViewModel* model, int32
     draw_label(canvas, center, irs_wire_bit(&capture->wire, bit_index) ? "1" : "0");
 }
 
+/* The receiver kept only the first IRS_PULSE_MAX pulses: say so where they end. */
+static void draw_cut_mark(Canvas* canvas, int32_t wave_end) {
+    const int32_t left = wave_end + CUT_MARK_GAP;
+    if(left < 0 || left + CUT_MARK_WIDTH > CONTENT_RIGHT) return;
+    canvas_draw_str(canvas, left, WAVE_LOW_Y, CUT_MARK_TEXT);
+}
+
 static void draw_wave(Canvas* canvas, const IrsCardViewModel* model) {
     const IrsCapture* capture = &model->capture;
     int32_t x = -model->wave_scroll_px;
@@ -493,6 +511,7 @@ static void draw_wave(Canvas* canvas, const IrsCardViewModel* model) {
         draw_cell_label(canvas, model, i, x);
         x += width;
     }
+    if(capture->pulses_truncated) draw_cut_mark(canvas, x);
 }
 
 static int32_t legend_half_px(int16_t half_us) {
