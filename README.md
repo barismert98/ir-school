@@ -12,13 +12,13 @@ Open Listen and point a remote at the top of the Flipper, where its infrared win
 
 Each signal opens a card with these layers. Up and Down move between them, Left and Right move inside one.
 
-- Summary: the protocol, the address and the command in hex, and how many repeat codes came while the button was held.
+- Summary: the protocol, the address and the command in hex, and how many repeats came while the button was held. A Sony remote sends every press three times, so a Sony press counts as held only from the fourth frame on.
 - Bits: the frame as it went out, split into its parts, such as the address, the command and their inverted copies. Left and Right highlight one part at a time with its value.
 - Pulses: the light pulses as they arrived, the header first, with each bit written under its pulses. At the bottom: what a 0 and a 1 look like for this protocol, and a 1 ms scale. Left and Right scroll.
 - Why: short lessons on how this protocol works. Left and Right turn the pages.
 - Compare: what changed between two presses.
 
-OK on any layer marks the signal. Press another button on the remote, or the same one again, and the card jumps to Compare: same address or not, which parts changed, in one sentence.
+OK on any layer marks the signal. Press another button on the remote, or the same one again, and the card adds the Compare layer: same address or not, which parts changed, in one sentence. When both presses use the same protocol, the card jumps straight to it.
 
 Signals that no protocol matches are still shown. IR School reads their bits from the pulses alone: it finds the header, decides whether the gaps or the flashes carry the bits, and shows the bytes in hex. Air conditioner remotes often land here, because they send their whole state on every press.
 
