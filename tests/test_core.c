@@ -7,6 +7,7 @@
 #include "../core/irs_frame.h"
 #include "../core/irs_guess.h"
 #include "../core/irs_profiles.h"
+#include "../core/irs_signal.h"
 #include "../core/irs_tv.h"
 #include "../helpers/irs_samples.h"
 
@@ -567,6 +568,76 @@ static void test_guess_long_frame_is_cut(void) {
     CHECK(irs_wire_bit(&guess.wire, 0) && !irs_wire_bit(&guess.wire, 1));
 }
 
+/* ---- irs_signal ---- */
+
+/* INFRARED_*_REPEAT_COUNT_MIN in the firmware: frames every press sends. */
+#define NEC_FRAMES_PER_PRESS     1
+#define SIRC_FRAMES_PER_PRESS    3
+#define PIONEER_FRAMES_PER_PRESS 2
+
+static void test_signal_frame_gap(void) {
+    CHECK(irs_is_frame_gap(-IRS_FRAME_GAP_MIN_US));
+    CHECK(irs_is_frame_gap(-NEC_REPEAT_GAP_US));
+    CHECK(!irs_is_frame_gap(-4500)); /* the longest header space, Samsung's */
+    CHECK(!irs_is_frame_gap(IRS_FRAME_GAP_MIN_US)); /* light is never a gap */
+}
+
+static void test_signal_hold_repeats(void) {
+    /* A Sony tap is three identical frames: no repeat yet. */
+    CHECK(irs_hold_repeats(SIRC_FRAMES_PER_PRESS, 1) == 0);
+    CHECK(irs_hold_repeats(SIRC_FRAMES_PER_PRESS, 3) == 0);
+    CHECK(irs_hold_repeats(SIRC_FRAMES_PER_PRESS, 4) == 1);
+    CHECK(irs_hold_repeats(SIRC_FRAMES_PER_PRESS, 10) == 7);
+    /* NEC: every repeat code after the frame is a repeat. */
+    CHECK(irs_hold_repeats(NEC_FRAMES_PER_PRESS, 1) == 0);
+    CHECK(irs_hold_repeats(NEC_FRAMES_PER_PRESS, 2) == 1);
+    CHECK(irs_hold_repeats(PIONEER_FRAMES_PER_PRESS, 2) == 0);
+    CHECK(irs_hold_repeats(PIONEER_FRAMES_PER_PRESS, 3) == 1);
+    /* An unknown count acts like one frame per press. */
+    CHECK(irs_hold_repeats(0, 2) == 1);
+    CHECK(irs_hold_repeats(SIRC_FRAMES_PER_PRESS, 0) == 0);
+    CHECK(irs_hold_repeats(1, UINT16_MAX) == UINT16_MAX - 1);
+}
+
+/* Two NEC frames, the second for another command, 40 ms apart. */
+static uint16_t build_two_codes(IrsCapture* capture, IrsWire* second) {
+    IrsWire first;
+    build_nec(capture, &first);
+    push_pulse(capture, -NEC_REPEAT_GAP_US);
+    const uint16_t second_start = capture->pulse_count;
+    irs_frame_build("NEC", 0x2C, 0x12, second);
+    push_frame(capture, second, irs_profile_find("NEC"));
+    return second_start;
+}
+
+static void test_signal_last_frame_start(void) {
+    IrsWire second;
+    const uint16_t second_start = build_two_codes(&capture_a, &second);
+    CHECK(irs_last_frame_start(capture_a.pulses, capture_a.pulse_count) == second_start);
+    /* Decoded on the gap that ends the frame: still the frame before the gap. */
+    push_pulse(&capture_a, -NEC_REPEAT_GAP_US);
+    CHECK(irs_last_frame_start(capture_a.pulses, capture_a.pulse_count) == second_start);
+    /* One frame alone starts at 0. */
+    IrsWire sent;
+    build_nec(&capture_a, &sent);
+    CHECK(irs_last_frame_start(capture_a.pulses, capture_a.pulse_count) == 0);
+    CHECK(irs_last_frame_start(capture_a.pulses, 0) == 0);
+}
+
+static void test_signal_keep_pulses_from(void) {
+    IrsWire second;
+    const uint16_t second_start = build_two_codes(&capture_a, &second);
+    const uint16_t total = capture_a.pulse_count;
+    irs_keep_pulses_from(&capture_a, second_start);
+    CHECK(capture_a.pulse_count == total - second_start);
+    CHECK(irs_guess(&capture_a, &guess));
+    CHECK(same_bits(&guess.wire, &second) && guess.frame_count == 1);
+    irs_keep_pulses_from(&capture_a, 0);
+    CHECK(capture_a.pulse_count == total - second_start);
+    irs_keep_pulses_from(&capture_a, IRS_PULSE_MAX);
+    CHECK(capture_a.pulse_count == 0);
+}
+
 /* ---- irs_compare ---- */
 
 #define SENTENCE_MAX_LINES 4
@@ -1083,6 +1154,10 @@ int main(void) {
     test_guess_width_without_header();
     test_guess_unknown_coding();
     test_guess_long_frame_is_cut();
+    test_signal_frame_gap();
+    test_signal_hold_repeats();
+    test_signal_last_frame_start();
+    test_signal_keep_pulses_from();
     test_compare_only_command();
     test_compare_other_address();
     test_compare_identical();

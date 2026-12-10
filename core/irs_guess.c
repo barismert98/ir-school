@@ -3,11 +3,9 @@
 #include <string.h>
 
 #include "irs_frame.h"
+#include "irs_signal.h"
 
 #define PERCENT 100
-/* Longer than any header space a known protocol uses (Samsung's 4.5 ms) and far
- * longer than any data space, so darkness this long ends a frame. */
-#define FRAME_GAP_MIN_US      6000
 /* A header must beat the longest other mark or space by this much. With
  * 25 percent jitter Sony's 2.4 ms header still beats its 1.2 ms marks by 20. */
 #define HEADER_MARGIN_PERCENT 110
@@ -45,10 +43,6 @@ static bool is_mark(int32_t pulse) {
     return pulse > 0;
 }
 
-static bool is_frame_gap(int32_t pulse) {
-    return pulse < 0 && duration_of(pulse) >= FRAME_GAP_MIN_US;
-}
-
 static uint16_t clamp_u16(uint32_t value) {
     return value > UINT16_MAX ? UINT16_MAX : (uint16_t)value;
 }
@@ -76,7 +70,7 @@ static uint16_t next_mark(const IrsCapture* capture, uint16_t from) {
 static Span first_frame(const IrsCapture* capture) {
     Span span = {next_mark(capture, 0), 0};
     span.end = span.start;
-    while(span.end < capture->pulse_count && !is_frame_gap(capture->pulses[span.end]))
+    while(span.end < capture->pulse_count && !irs_is_frame_gap(capture->pulses[span.end]))
         span.end++;
     return span;
 }
@@ -88,7 +82,7 @@ static uint16_t count_frames(const IrsCapture* capture) {
         const int32_t pulse = capture->pulses[i];
         if(is_mark(pulse) && !in_frame) frames++;
         if(is_mark(pulse)) in_frame = true;
-        if(is_frame_gap(pulse)) in_frame = false;
+        if(irs_is_frame_gap(pulse)) in_frame = false;
     }
     return frames;
 }
