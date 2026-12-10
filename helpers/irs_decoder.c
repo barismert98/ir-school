@@ -36,6 +36,8 @@ static void clear_signal(IrsDecoder* decoder) {
 
 /* Signed like the capture: + is light on, - is light off. */
 static void store_pulse(IrsCapture* capture, bool level, uint32_t duration_us) {
+    /* Once one pulse is lost, a later one would sit next to the wrong neighbor. */
+    if(capture->pulses_truncated) return;
     /* Darkness before the first flash is only the wait for a button. */
     if(capture->pulse_count == 0 && !level) return;
     if(capture->pulse_count >= IRS_PULSE_MAX) {
@@ -51,8 +53,19 @@ static bool is_same_code(const IrsCapture* capture, const InfraredMessage* messa
            capture->address == message->address && capture->command == message->command;
 }
 
+/* Another button in the same signal: its pulses start at its own frame, so the
+ * Pulses layer shows the code on the card. If pulses were already lost, where
+ * that frame began is unknown: keep none rather than the old code's. */
+static void restart_pulses_at_last_frame(IrsCapture* capture) {
+    const uint16_t first = capture->pulses_truncated ?
+                               capture->pulse_count :
+                               irs_last_frame_start(capture->pulses, capture->pulse_count);
+    irs_keep_pulses_from(capture, first);
+}
+
 static void start_decoded_capture(IrsDecoder* decoder, const InfraredMessage* message) {
     IrsCapture* capture = &decoder->capture;
+    if(decoder->is_published) restart_pulses_at_last_frame(capture);
     strlcpy(
         capture->protocol, infrared_get_protocol_name(message->protocol), sizeof(capture->protocol));
     capture->is_decoded = true;
