@@ -26,7 +26,9 @@
 #define BASE_LEFT       16
 #define BASE_RIGHT      35
 #define BASE_Y          31
-#define SIDE_X          55
+/* "Soundbar remote", the widest side text, is 72 px of FontSecondary ink: from
+ * here it ends at column 125, clear of the 128 px edge. */
+#define SIDE_X          54
 #define TITLE_Y         10
 #define REMOTE_Y        21
 #define BUTTON_Y        31
