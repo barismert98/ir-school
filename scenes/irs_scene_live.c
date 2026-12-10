@@ -26,13 +26,14 @@ static void open_card(IrSchoolApp* app) {
 
 void irs_scene_live_on_enter(void* context) {
     IrSchoolApp* app = context;
+    /* Presses already seen were shown on the card; only a new one opens it again.
+     * Taken before the receiver starts, so a press in between still counts as new. */
+    app->live_press = ir_school_latest_press(app).press;
     /* Still running when coming back from the card, which wanted the next press too. */
     if(!irs_rx_start(app->rx)) {
         show_busy(app);
         return;
     }
-    /* Presses already seen were shown on the card; only a new one opens it again. */
-    app->live_press = ir_school_latest_press(app).press;
     show_last_heard(app);
     view_dispatcher_switch_to_view(app->view_dispatcher, IrsViewIdLive);
 }
